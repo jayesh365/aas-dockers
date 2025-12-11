@@ -1,0 +1,451 @@
+################################################################################
+# Unified Aerial Autonomy Stack Image (simulation + ground + aircraft)        #
+################################################################################
+
+# FROM nvcr.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04 AS ros2-image
+
+FROM nvidia/opengl:1.2-glvnd-runtime-ubuntu22.04 AS ros2-image
+
+# Tell apt (and other Debian tools) not to prompt for user input during package installs
+ENV DEBIAN_FRONTEND=noninteractive
+
+# ------------------------------------------------------------------------------
+# Base utilities
+# ------------------------------------------------------------------------------
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        wget gosu htop vim ruby tmux net-tools iproute2 iputils-ping netcat-openbsd \
+        python3-pip python3-venv \
+        mesa-utils \
+    && gem install tmuxinator \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------------------
+# ROS2 Humble
+# (same setup as in all three original Dockerfiles)
+# ------------------------------------------------------------------------------
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        locales \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+RUN locale-gen en_US en_US.UTF-8
+RUN update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
+ENV LANG=en_US.UTF-8
+
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        software-properties-common curl \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+    -o /usr/share/keyrings/ros-archive-keyring.gpg
+
+RUN echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu \
+    $(. /etc/os-release && echo $UBUNTU_CODENAME) main" \
+    | tee /etc/apt/sources.list.d/ros2.list > /dev/null
+
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        ros-humble-desktop ros-dev-tools \
+        ros-humble-bondcpp ros-humble-ament-cmake-clang-format \
+        ros-humble-vision-msgs \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN echo "source /opt/ros/humble/setup.bash" >> /root/.bashrc
+RUN rosdep init || true
+
+################################################################################
+# Stage 2 - ROS + QGC + Zenoh ##################################################
+################################################################################
+FROM ros2-image AS ros2-qgc-zenoh-image
+
+# QGroundControl (as qgcuser)
+WORKDIR /
+RUN useradd -m -s /bin/bash qgcuser \
+ && usermod -aG dialout qgcuser
+
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl \
+        libfuse2 \
+        libxcb-xinerama0 libxkbcommon-x11-0 libxcb-cursor-dev \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN wget https://d176tv9ibo4jno.cloudfront.net/latest/QGroundControl-x86_64.AppImage && \
+    chmod +x /QGroundControl-x86_64.AppImage && \
+    /QGroundControl-x86_64.AppImage --appimage-extract && \
+    rm /QGroundControl-x86_64.AppImage
+# Run with: gosu qgcuser /squashfs-root/AppRun
+
+# Zenoh (same as in ground + simulation)
+RUN echo "deb [trusted=yes] https://download.eclipse.org/zenoh/debian-repo/ /" \
+    | tee -a /etc/apt/sources.list > /dev/null
+RUN apt-get update && \
+    apt-get install -y zenoh-bridge-ros2dds \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+################################################################################
+# Stage 3 - Gazebo Harmonic ####################################################
+################################################################################
+FROM ros2-qgc-zenoh-image AS ros2-qgc-zenoh-gz-image
+
+# Gazebo Harmonic
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        lsb-release gnupg \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl https://packages.osrfoundation.org/gazebo.gpg \
+    --output /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
+
+RUN echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] http://packages.osrfoundation.org/gazebo/ubuntu-stable $(lsb_release -cs) main" \
+    | tee /etc/apt/sources.list.d/gazebo-stable.list > /dev/null
+
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        gz-harmonic ros-humble-ros-gzharmonic \
+        libgz-transport13-* libgz-msgs10-dev \
+        python3-gz-transport13 python3-gz-msgs10 \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+# Run with: gz sim
+
+################################################################################
+# Stage 4 - PX4 SITL tools #####################################################
+################################################################################
+FROM ros2-qgc-zenoh-gz-image AS ros2-qgc-zenoh-gz-px4-image
+
+# PX4 SITL (tools only; build later after patching)
+COPY /github_clones/PX4-Autopilot /aas/github_apps/PX4-Autopilot
+WORKDIR /aas/github_apps/PX4-Autopilot
+RUN bash ./Tools/setup/ubuntu.sh --no-sim-tools
+
+################################################################################
+# Stage 5 - ArduPilot + ArduPilot Gazebo #######################################
+################################################################################
+FROM ros2-qgc-zenoh-gz-px4-image AS ros2-qgc-zenoh-gz-px4-ardupilot-image
+
+# ArduPilot SITL
+COPY /github_clones/ardupilot /aas/github_apps/ardupilot
+WORKDIR /aas/github_apps/ardupilot
+
+RUN useradd -m -s /bin/bash arduuser && \
+    echo "arduuser ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/arduuser && \
+    chmod 0440 /etc/sudoers.d/arduuser && \
+    gosu arduuser git config --global --add safe.directory /aas/github_apps/ardupilot && \
+    chown -R arduuser:arduuser /aas/github_apps/ardupilot
+
+RUN USER=arduuser gosu arduuser bash ./Tools/environment_install/install-prereqs-ubuntu.sh -y
+
+RUN gosu arduuser bash -c "cd /aas/github_apps/ardupilot && ./waf configure --board sitl && ./waf build"
+
+RUN chown -R root:root /aas/github_apps/ardupilot
+# Run with: /aas/github_apps/ardupilot/build/sitl/bin/arducopter
+
+# ArduPilot Gazebo Plugin
+COPY /github_clones/ardupilot_gazebo /aas/github_apps/ardupilot_gazebo
+WORKDIR /aas/github_apps/ardupilot_gazebo
+
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        rapidjson-dev \
+        libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir --resume-retries 5 "numpy<2" mavproxy
+
+ENV GZ_VERSION=harmonic
+
+RUN mkdir build && cd build && \
+    cmake .. -DCMAKE_BUILD_TYPE=Release && \
+    make -j$(nproc)
+
+# Pre-build SITL vehicles
+RUN /aas/github_apps/ardupilot/Tools/autotest/sim_vehicle.py -v ArduCopter
+RUN /aas/github_apps/ardupilot/Tools/autotest/sim_vehicle.py -v ArduPlane
+
+################################################################################
+# Temporary stage to filter PX4 airframes ######################################
+################################################################################
+FROM ubuntu:22.04 AS airframe_filter_stage
+COPY simulation/simulation_resources/aircraft_models/ /temp_folder
+RUN mkdir /airframes
+RUN find /temp_folder -type f -regex '.*/[0-9]+_.*' -exec cp {} /airframes/ \;
+
+################################################################################
+# Stage 6 - PX4 patch + airframes + build ######################################
+################################################################################
+FROM ros2-qgc-zenoh-gz-px4-ardupilot-image AS ros2-qgc-zenoh-gz-px4custom-ardupilot-image
+
+# Apply PX4 patch
+COPY simulation/simulation_resources/patches/px4-v1.16.0.patch /aas/github_apps/px4-v1.16.0.patch
+WORKDIR /aas/github_apps/PX4-Autopilot
+RUN git apply ../px4-v1.16.0.patch
+
+# Replace dds_topics.yaml
+COPY simulation/simulation_resources/patches/dds_topics.yaml \
+    /aas/github_apps/PX4-Autopilot/src/modules/uxrce_dds_client/dds_topics.yaml
+
+# Add PX4 Airframes ROMFS
+COPY --from=airframe_filter_stage /airframes/ \
+    /aas/github_apps/PX4-Autopilot/ROMFS/px4fmu_common/init.d-posix/airframes/
+
+WORKDIR /aas/github_apps/PX4-Autopilot/ROMFS/px4fmu_common/init.d-posix/airframes
+RUN rm -f CMakeLists.txt && \
+    echo "px4_add_romfs_files(" >> CMakeLists.txt && \
+    find ./ -type f -printf '%f\n' | sed 's/^/  /' >> CMakeLists.txt && \
+    echo ")" >> CMakeLists.txt
+
+# Build PX4 SITL
+WORKDIR /aas/github_apps/PX4-Autopilot
+RUN make px4_sitl
+# Run with: /aas/github_apps/PX4-Autopilot/build/px4_sitl_default/bin/px4
+
+################################################################################
+# Stage 7 - GStreamer + pymavlink (simulation side) ###########################
+################################################################################
+FROM ros2-qgc-zenoh-gz-px4custom-ardupilot-image AS ros2-qgc-zenoh-gz-px4custom-ardupilot-gst-pymavlink-image
+
+# GStreamer (simulation-side streaming)
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        gstreamer1.0-tools \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-ugly \
+        gstreamer1.0-libav \
+        gstreamer1.0-gl \
+        python3-gi gir1.2-gst-plugins-base-1.0 gir1.2-gstreamer-1.0 \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# pymavlink
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir --resume-retries 5 pymavlink pyserial
+
+################################################################################
+# Stage 8 - simulation-dev-image ##############################################
+################################################################################
+FROM ros2-qgc-zenoh-gz-px4custom-ardupilot-gst-pymavlink-image AS simulation-dev-image
+
+# wm tools for Gazebo window
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        wmctrl x11-xserver-utils \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# PX4 flight_review
+RUN apt-get update && \
+    apt-get install -y sqlite3 libfftw3-bin libfftw3-dev \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY /github_clones/flight_review /aas/github_apps/flight_review
+WORKDIR /aas/github_apps/flight_review/app
+RUN python3 -m venv /px4rf-env
+RUN /px4rf-env/bin/pip3 install --no-cache-dir --upgrade pip && \
+    /px4rf-env/bin/pip3 install --no-cache-dir --resume-retries 5 -r requirements.txt
+
+# Simulation resources + helpers
+COPY simulation/simulation_resources/ /aas/simulation_resources
+RUN chmod +x /aas/simulation_resources/aircraft_models/_create_ardupilot_models.sh
+RUN chmod +x /aas/simulation_resources/simulation_worlds/_create_ardupilot_world.sh
+
+# QGC config for sim (GND_CONTAINER=false case)
+COPY ground/ground_resources/patches/QGroundControl.ini \
+    /home/qgcuser/.config/QGroundControl/QGroundControl.ini
+
+# Build gz_gst_bridge
+WORKDIR /aas/simulation_resources/comms/gz_gst_bridge
+RUN mkdir build && cd build \
+    && cmake .. -DCMAKE_BUILD_TYPE=Release \
+    && make
+
+# Base tmux config for simulation
+WORKDIR /aas
+COPY simulation/simulation.yml.erb /aas/simulation.yml.erb
+
+################################################################################
+# FINAL STAGE - unified dev image #############################################
+################################################################################
+FROM simulation-dev-image AS aas-dev-image
+
+# ------------------------------------------------------------------------------
+# PX4 message packages (px4_msgs) + KISS-ICP workspace
+# (from aircraft Dockerfile)
+# ------------------------------------------------------------------------------
+COPY /github_clones/px4_msgs /aas/github_ws/src/px4_msgs
+COPY /github_clones/kiss-icp /aas/github_ws/src/kiss-icp
+
+WORKDIR /aas/github_ws
+
+# KISS-ICP requires CMake >= 3.24
+RUN pip3 install --no-cache-dir --upgrade "cmake>=3.24"
+
+RUN rosdep update
+# RUN rosdep install --from-paths src --ignore-src --rosdistro humble -y
+RUN rosdep install --from-paths src --ignore-src --rosdistro humble -y \
+    --skip-keys="sophus robin-map robin-map-dev"
+
+
+
+
+RUN bash -c "source /opt/ros/humble/setup.bash && colcon build --symlink-install"
+
+# ------------------------------------------------------------------------------
+# Micro XRCE-DDS Agent
+# ------------------------------------------------------------------------------
+# Copy Micro XRCE-DDS-Agent source
+COPY /github_clones/Micro-XRCE-DDS-Agent /aas/github_apps/Micro-XRCE-DDS-Agent
+
+WORKDIR /aas/github_apps/Micro-XRCE-DDS-Agent
+RUN mkdir build && cd build && \
+    cmake .. -DCMAKE_BUILD_TYPE=Release && \
+    make -j$(nproc) && \
+    make install && \
+    ldconfig
+
+
+# ------------------------------------------------------------------------------
+# MAVROS + extras
+# ------------------------------------------------------------------------------
+RUN apt-get update && \
+    apt-get install -y \
+        ros-humble-mavros \
+        ros-humble-mavros-extras \
+        ros-humble-mavros-msgs \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN /opt/ros/humble/lib/mavros/install_geographiclib_datasets.sh
+
+# ------------------------------------------------------------------------------
+# YOLOv8 + ONNX in /yolo-env + GStreamer/OpenCV + onnxruntime-gpu
+# ------------------------------------------------------------------------------
+RUN python3 -m venv /yolo-env
+
+RUN /yolo-env/bin/pip3 install --no-cache-dir --upgrade pip && \
+    /yolo-env/bin/pip3 install --no-cache-dir --resume-retries 5 ultralytics onnx
+
+WORKDIR /aas/yolo
+RUN /yolo-env/bin/python3 -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', opset=12, imgsz=640)" && \
+    mv yolov8n.onnx yolov8n_640.onnx && \
+    /yolo-env/bin/python3 -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', opset=12, imgsz=320)" && \
+    mv yolov8n.onnx yolov8n_320.onnx && \
+    /yolo-env/bin/python3 -c "import json; from ultralytics import YOLO; print(json.dumps(YOLO('yolov8n.pt').names))" | grep '{' > coco.json && \
+    rm yolov8n.pt
+
+RUN wget https://github.com/intel-iot-devkit/sample-videos/raw/master/person-bicycle-car-detection.mp4 \
+    -O /sample.mp4
+
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        gstreamer1.0-tools \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-ugly \
+        gstreamer1.0-libav \
+        python3-opencv \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir --resume-retries 5 "numpy<2" onnxruntime-gpu
+
+# ------------------------------------------------------------------------------
+# KISS-ICP build (already in github_ws/src)
+# ------------------------------------------------------------------------------
+WORKDIR /aas/github_ws
+RUN bash -c "source /opt/ros/humble/setup.bash && colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release"
+
+# ensure pymavlink is available globally (aircraft Dockerfile did this too)
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir --resume-retries 5 pymavlink pyserial
+
+# (zenoh already installed from earlier stages)
+
+# ------------------------------------------------------------------------------
+# PlotJuggler (aircraft)
+# ------------------------------------------------------------------------------
+RUN apt-get update && \
+    apt-get install -y \
+        ros-humble-plotjuggler \
+        ros-humble-plotjuggler-ros \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------------------
+# Ground ROS workspace and resources
+# ------------------------------------------------------------------------------
+RUN apt update \
+    && apt install -y --no-install-recommends \
+        wmctrl x11-xserver-utils \
+    && apt clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# MAVLink C library
+COPY /github_clones/c_library_v2 /usr/local/include/mavlink/
+
+# Ground workspace
+COPY ground/ground_ws/src /aas/ground_ws/src
+WORKDIR /aas/ground_ws
+RUN rosdep update
+RUN rosdep install --from-paths src/ --ignore-src --rosdistro humble -y
+
+RUN bash -c "source /opt/ros/humble/setup.bash && (source /aas/github_ws/install/setup.bash || true) && colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release"
+
+# Ground resources
+COPY ground/ground_resources/ /aas/ground_resources
+COPY ground/ground_resources/patches/QGroundControl.ini \
+    /home/qgcuser/.config/QGroundControl/QGroundControl.ini
+
+RUN echo "source /aas/ground_ws/install/setup.bash" >> /root/.bashrc
+
+# ------------------------------------------------------------------------------
+# Aircraft ROS workspace and resources
+# ------------------------------------------------------------------------------
+COPY ground/ground_ws/src/ground_system_msgs /aas/aircraft_ws/src/ground_system_msgs
+COPY aircraft/aircraft_ws/src /aas/aircraft_ws/src
+WORKDIR /aas/aircraft_ws
+
+RUN rosdep update
+RUN rosdep install --from-paths src/ --ignore-src --rosdistro humble -y --skip-keys "px4_msgs"
+
+RUN bash -c "source /opt/ros/humble/setup.bash && source /aas/github_ws/install/setup.bash && colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release"
+
+COPY aircraft/aircraft_resources/ /aas/aircraft_resources
+COPY aircraft/aircraft_resources/patches/kiss_icp.rviz \
+    /aas/github_ws/src/kiss-icp/ros/rviz/kiss_icp.rviz
+COPY aircraft/aircraft_resources/patches/apm_pluginlists.yaml \
+    /opt/ros/humble/share/mavros/launch/apm_pluginlists.yaml
+
+RUN ln -s /aas/aircraft_resources/patches/cancellable_action.py /usr/local/bin/cancellable_action
+RUN chmod +x /aas/aircraft_resources/patches/cancellable_action.py
+
+RUN echo "source /aas/github_ws/install/setup.bash" >> /root/.bashrc
+RUN echo "source /aas/aircraft_ws/install/setup.bash" >> /root/.bashrc
+
+# ------------------------------------------------------------------------------
+# tmuxinator configs
+# ------------------------------------------------------------------------------
+WORKDIR /aas
+COPY ground/ground.yml.erb /aas/ground.yml.erb
+COPY aircraft/aircraft.yml.erb /aas/aircraft.yml.erb
+# simulation.yml.erb already copied in simulation-dev-image
+
+# ------------------------------------------------------------------------------
+# Final entrypoint
+# (default: simulation tmux layout; you can override at runtime)
+# ------------------------------------------------------------------------------
+ENTRYPOINT ["tmuxinator", "start", "-p", "/aas/simulation.yml.erb"]
+
